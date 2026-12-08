@@ -1,32 +1,25 @@
-pipeline {
-    agent any
-    options {
-        skipStagesAfterUnstable()
+node {
+    stage('Checkout') {
+        checkout scm
     }
-    stages {
-        stage('Build') {
-            steps {
-                sh 'python3 -m py_compile sources/add2vals.py sources/calc.py'
-            }
+
+    stage('Build') {
+        docker.image('python:3.12-alpine').inside {
+            sh 'python -m py_compile sources/add2vals.py sources/calc.py'
         }
-        stage('Test') {
-            steps {
-                sh 'py.test --verbose --junit-xml test-reports/results.xml sources/test_calc.py'
-            }
-            post {
-                always {
-                    junit 'test-reports/results.xml'
-                }
-            }
-        }
-        stage('Deliver') {
-            steps {
-                sh 'pyinstaller --onefile sources/add2vals.py'
-            }
-            post {
-                success {
-                    archiveArtifacts 'dist/add2vals'
-                }
+    }
+
+    stage('Test') {
+        docker.image('python:3.12-slim').inside {
+            try {
+                // venv dipakai karena container berjalan sebagai user non-root
+                sh '''
+                    python -m venv .venv
+                    .venv/bin/pip install --no-cache-dir pytest
+                    .venv/bin/python -m pytest --verbose --junit-xml test-reports/results.xml sources/test_calc.py
+                '''
+            } finally {
+                junit allowEmptyResults: true, testResults: 'test-reports/results.xml'
             }
         }
     }
