@@ -5,7 +5,7 @@ node {
 
     stage('Build') {
         docker.image('python:3.12-alpine').inside {
-            sh 'python -m py_compile sources/add2vals.py sources/calc.py'
+            sh 'python -m py_compile sources/add2vals.py sources/calc.py sources/app.py'
         }
     }
 
@@ -16,10 +16,52 @@ node {
                 sh '''
                     python -m venv .venv
                     .venv/bin/pip install --no-cache-dir pytest
-                    .venv/bin/python -m pytest --verbose --junit-xml test-reports/results.xml sources/test_calc.py
+                    .venv/bin/python -m pytest --verbose --junit-xml test-reports/results.xml sources
                 '''
             } finally {
                 junit allowEmptyResults: true, testResults: 'test-reports/results.xml'
+            }
+        }
+    }
+
+    // Simpan file yang sudah lolos test, supaya yang di-deploy persis sama
+    stash name: 'aplikasi', includes: 'Dockerfile, sources/*.py'
+}
+
+// Sengaja di luar node: selama menunggu klik, tidak ada executor yang tertahan
+stage('Manual Approval') {
+    input message: 'Lanjutkan ke tahap Deploy?'
+}
+
+node {
+    stage('Deploy') {
+        if (!env.EC2_HOST) {
+            error 'EC2_HOST belum diisi di Manage Jenkins > System > Environment variables'
+        }
+        deleteDir()
+        unstash 'aplikasi'
+
+        withCredentials([sshUserPrivateKey(credentialsId: 'ec2-ssh-key',
+                                           keyFileVariable: 'SSH_KEY',
+                                           usernameVariable: 'SSH_USER')]) {
+            // Kutip tunggal: $SSH_KEY dibaca oleh shell, bukan disisipkan oleh Groovy
+            def ssh = 'ssh -i "$SSH_KEY" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 "$SSH_USER@$EC2_HOST"'
+            // Tulis ke file log di EC2 dan ke serial console (System log)
+            def catat = 'sudo tee -a /var/log/calc-app.log /dev/console > /dev/null'
+
+            sh "tar czf - Dockerfile sources | ${ssh} 'rm -rf calc-app && mkdir calc-app && tar xzf - -C calc-app'"
+            sh "${ssh} 'cd calc-app && docker build -t calc-app .'"
+
+            try {
+                sh "${ssh} 'docker rm -f calc-app 2>/dev/null; docker run -d --init --name calc-app -p 80:8000 calc-app'"
+                sh "${ssh} 'curl -fsS --retry 10 --retry-delay 2 --retry-all-errors http://localhost/health'"
+                sh "${ssh} 'echo \"[calc-app] build ${env.BUILD_NUMBER} aktif\" | ${catat}'"
+
+                echo "Aplikasi aktif di http://${env.EC2_HOST} selama 1 menit"
+                sleep(time: 1, unit: 'MINUTES')
+            } finally {
+                // Jalan juga kalau ada error atau build dibatalkan, jadi aplikasi pasti berhenti
+                sh "${ssh} '{ docker logs calc-app 2>&1; docker stop calc-app >/dev/null; echo \"[calc-app] build ${env.BUILD_NUMBER} dihentikan\"; } | ${catat}'"
             }
         }
     }
